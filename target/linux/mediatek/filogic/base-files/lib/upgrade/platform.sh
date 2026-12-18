@@ -1,5 +1,8 @@
 REQUIRE_IMAGE_METADATA=1
 RAMFS_COPY_BIN='fitblk fit_check_sign'
+case "$(board_name)" in
+	engenius,ecw516l) RAMFS_COPY_BIN="$RAMFS_COPY_BIN head mktemp sha256sum" ;;
+esac
 
 asus_initial_setup()
 {
@@ -159,6 +162,10 @@ platform_do_upgrade() {
 	local board=$(board_name)
 
 	case "$board" in
+	engenius,ecw516l)
+		ecw516l_do_upgrade "$1" && nand_do_upgrade_success
+		nand_do_upgrade_failed
+		;;
 	abt,asr3000|\
 	acer,predator-w6x-ubootmod|\
 	asus,rt-ax59u-ubi|\
@@ -424,6 +431,10 @@ platform_check_image() {
 	[ "$#" -gt 1 ] && return 1
 
 	case "$board" in
+	engenius,ecw516l)
+		ecw516l_check_image "$1"
+		return $?
+		;;
 	abt,asr3000|\
 	acer,predator-w6x-ubootmod|\
 	asus,rt-ax59u-ubi|\
