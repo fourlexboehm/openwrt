@@ -6,9 +6,11 @@ pr=$(gh api repos/openwrt/openwrt/pulls/27637 --jq '[.state, .head.sha] | @tsv')
 read -r state patch_head <<< "$pr"
 
 if [[ $state != open ]]; then
-	echo "OpenWrt PR #27637 is $state; skipping the fork build."
+	# Fail rather than skip quietly, so GitHub emails about it: a merged PR means the
+	# ECW516L is in upstream snapshots and this fork build can be retired.
 	echo "build=false" >> "$GITHUB_OUTPUT"
-	exit 0
+	echo "::error::OpenWrt PR #27637 is $state; no ECW516L build this week."
+	exit 1
 fi
 
 git clone --filter=blob:none --no-checkout --single-branch --branch main \
@@ -23,10 +25,14 @@ fi
 
 patch_base=$(git merge-base "$upstream_head" "$patch_head")
 git checkout --detach "$patch_head"
-git -c user.name='github-actions[bot]' \
+if ! git -c user.name='github-actions[bot]' \
 	-c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
 	-c commit.gpgsign=false \
-	rebase --onto "$upstream_head" "$patch_base"
+	rebase --onto "$upstream_head" "$patch_base"; then
+	git status --short | sed -n '/^\(UU\|AA\|DU\|UD\) /p'
+	echo "::error::The ECW516L patch ($patch_head) no longer rebases onto upstream main ($upstream_head)."
+	exit 1
+fi
 
 {
 	echo "upstream=$upstream_head"

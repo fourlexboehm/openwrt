@@ -128,8 +128,8 @@ jobs:
           pr=$(gh api repos/openwrt/openwrt/pulls/27637 --jq '[.state, .head.sha] | @tsv')
           read -r state head <<< "$pr"
           if [[ $state != open || $head != "$PATCH_SHA" ]]; then
-            echo "PR #27637 closed or changed during the build; keeping the previous release."
-            exit 0
+            echo "::error::PR #27637 closed or changed during the build; keeping the previous release."
+            exit 1
           fi
           sha256sum --check SHA256SUMS
           cat > release-notes.md <<EOF
