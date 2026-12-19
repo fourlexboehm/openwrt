@@ -1,0 +1,137 @@
+name: ECW516L weekly snapshots
+
+on:
+  schedule:
+    - cron: '17 0 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ecw516l-weekly
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'fourlexboehm/openwrt' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    outputs:
+      upstream: ${{ steps.source.outputs.upstream }}
+      patch: ${{ steps.source.outputs.patch }}
+      source: ${{ steps.source.outputs.source }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Rebase the ECW516L patch on upstream main
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/ecw516l-weekly-source.sh source
+
+      - name: Install build dependencies
+        if: steps.source.outputs.build == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc gettext \
+            git libelf-dev libncurses-dev libssl-dev python3-setuptools \
+            rsync subversion swig time unzip zlib1g-dev file wget xsltproc
+
+      - name: Build the ECW516L profile
+        if: steps.source.outputs.build == 'true'
+        working-directory: source
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install luci-ssl freeradius3-default
+          cat > .config <<'EOF'
+          CONFIG_DEVEL=y
+          CONFIG_BPF_TOOLCHAIN_HOST=y
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_engenius_ecw516l=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_freeradius3-default=y
+          CONFIG_PACKAGE_freeradius3-mod-eap-tls=y
+          CONFIG_PACKAGE_wpad-mbedtls=y
+          # CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+          EOF
+          make defconfig
+          for option in CONFIG_TARGET_mediatek_filogic_DEVICE_engenius_ecw516l \
+              CONFIG_PACKAGE_luci-ssl CONFIG_PACKAGE_freeradius3-default \
+              CONFIG_PACKAGE_freeradius3-mod-eap-tls CONFIG_PACKAGE_wpad-mbedtls; do
+            grep -Fx "$option=y" .config
+          done
+          if grep -Fxq 'CONFIG_PACKAGE_wpad-basic-mbedtls=y' .config; then
+            echo "Basic wpad conflicts with full wpad" >&2
+            exit 1
+          fi
+          make -j"$(nproc)" BUILD_LOG=1
+
+      - name: Collect and checksum the two images
+        if: steps.source.outputs.build == 'true'
+        run: |
+          mkdir ecw516l-images
+          for kind in factory sysupgrade; do
+            cp source/bin/targets/mediatek/filogic/*engenius_ecw516l-squashfs-"$kind".bin \
+              "ecw516l-images/ecw516l-$kind.bin"
+            test -s "ecw516l-images/ecw516l-$kind.bin"
+          done
+          cd ecw516l-images
+          sha256sum ecw516l-factory.bin ecw516l-sysupgrade.bin > SHA256SUMS
+
+      - uses: actions/upload-artifact@v6
+        if: steps.source.outputs.build == 'true'
+        with:
+          name: ecw516l-weekly-images
+          path: ecw516l-images/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: ecw516l-weekly-build-logs
+          path: source/logs/
+
+  publish:
+    needs: build
+    if: needs.build.outputs.source != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: ecw516l-weekly-images
+          path: ecw516l-images
+
+      - name: Publish firmware and checksums
+        working-directory: ecw516l-images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ needs.build.outputs.upstream }}
+          PATCH_SHA: ${{ needs.build.outputs.patch }}
+          SOURCE_SHA: ${{ needs.build.outputs.source }}
+        run: |
+          pr=$(gh api repos/openwrt/openwrt/pulls/27637 --jq '[.state, .head.sha] | @tsv')
+          read -r state head <<< "$pr"
+          if [[ $state != open || $head != "$PATCH_SHA" ]]; then
+            echo "PR #27637 closed or changed during the build; keeping the previous release."
+            exit 0
+          fi
+          sha256sum --check SHA256SUMS
+          cat > release-notes.md <<EOF
+          Unofficial ECW516L development snapshot. Use **ecw516l-sysupgrade.bin** for updates from OpenWrt.
+
+          - Upstream main: https://github.com/openwrt/openwrt/commit/$UPSTREAM_SHA
+          - ECW516L patch: https://github.com/openwrt/openwrt/pull/27637/commits/$PATCH_SHA
+          - Rebased build commit: \`$SOURCE_SHA\`
+          - Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          EOF
+          gh release create "ecw516l-weekly-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            ecw516l-factory.bin ecw516l-sysupgrade.bin SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "ECW516L weekly snapshot $(date -u +%F)" \
+            --notes-file release-notes.md
